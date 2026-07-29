@@ -205,7 +205,8 @@ void enableDriver(bool on) {
 
 int rpmToStepRate(int rpm) {
   if (rpm <= 0) return 0;
-  return (long)rpm * STEPS_PER_REV / 60L;
+  int rate = (long)rpm * STEPS_PER_REV / 60L;
+  return motorDirectionCW ? rate : -rate;
 }
 
 void startMotor() {
@@ -213,10 +214,8 @@ void startMotor() {
   motorRunning = true;
   ramping = true;
   rampStartMs = millis();
-  rampFromRpm = stepper.speed() * 60L / STEPS_PER_REV;
-  if (rampFromRpm < 0) rampFromRpm = 0;
+  rampFromRpm = abs(stepper.speed() * 60L / STEPS_PER_REV);
   stepper.setSpeed(0);
-  stepper.setDirection(motorDirectionCW ? AccelStepper::FORWARD : AccelStepper::BACKWARD);
   enableDriver(true);
   Serial.print("Motor started: ");
   Serial.print(targetRpm);
@@ -227,8 +226,7 @@ void stopMotor() {
   if (!motorRunning && !ramping) return;
   ramping = true;
   rampStartMs = millis();
-  rampFromRpm = stepper.speed() * 60L / STEPS_PER_REV;
-  if (rampFromRpm < 0) rampFromRpm = 0;
+  rampFromRpm = abs(stepper.speed() * 60L / STEPS_PER_REV);
   motorRunning = false;
   Serial.println("Motor stopping (ramp down)");
 }
@@ -315,8 +313,7 @@ void handleSetSpeed() {
       if (motorRunning) {
         ramping = true;
         rampStartMs = millis();
-        rampFromRpm = stepper.speed() * 60L / STEPS_PER_REV;
-        if (rampFromRpm < 0) rampFromRpm = 0;
+        rampFromRpm = abs(stepper.speed() * 60L / STEPS_PER_REV);
       }
     }
   }
