@@ -31,7 +31,6 @@
 
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
-#include <Update.h>
 #include <ArduinoOTA.h>
 #include <AccelStepper.h>
 #include <ArduinoJson.h>
