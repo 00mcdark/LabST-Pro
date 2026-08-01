@@ -1,32 +1,26 @@
 /*
  * web.cpp - synchronous web server (ESP8266WebServer), REST API and OTA.
- * Serves static files from LittleFS and exposes a JSON control API.
+ * Serves the static UI from LittleFS and exposes a JSON control API.
  *
- * Uses the core ESP8266WebServer (no external async dependency) so the
- * build stays simple and reliable. Call server.handleClient() in loop().
+ * Uses the core ESP8266WebServer so the build stays dependency-light.
+ * Call server.handleClient() in loop().
  */
 #include <Arduino.h>
 #include <ESP8266WebServer.h>
 #include <ArduinoJson.h>
 #include <LittleFS.h>
+#include <Update.h>
 #include "config.h"
 #include "settings.h"
 #include "stepper.h"
 
-// Helpers defined in main.cpp (declared before use in this TU)
-int  readPotRpm();
-void doStallRecovery();
-
-extern Stepper stirrer;
-extern Settings settings;
-extern bool timerActive;
-extern uint32_t timerEndMs;
-extern float lastTempC;
-extern int   stallRestarts;
+extern Stepper   stirrer;
+extern Settings   settings;
+extern bool       timerActive;
+extern uint32_t   timerEndMs;
 
 ESP8266WebServer server(80);
 
-// --- small helpers -------------------------------------------------------
 static String readFile(const String &path) {
   File f = LittleFS.open(path, "r");
   if (!f) return "";
@@ -41,13 +35,23 @@ static void sendJson(const JsonDocument &doc) {
   server.send(200, "application/json", out);
 }
 
+static uint32_t timerLeftSec() {
+  if (!timerActive) return 0;
+  if (millis() >= timerEndMs) return 0;
+  return (timerEndMs - millis()) / 1000;
+}
+
 void setupWeb() {
-  // Serve static files; default index.html
+  // ---- static files (index.html + assets from LittleFS) ----
   server.onNotFound([]() {
     String p = server.uri();
     if (p.endsWith("/")) p += "index.html";
+    String ct = "application/octet-stream";
+    if (p.endsWith(".html")) ct = "text/html";
+    else if (p.endsWith(".css")) ct = "text/css";
+    else if (p.endsWith(".js"))  ct = "text/javascript";
     if (LittleFS.exists(p)) {
-      server.send(200, "text/html", readFile(p));
+      server.streamFile(p, ct);
     } else {
       server.send(404, "text/plain", "Not found");
     }
@@ -56,18 +60,17 @@ void setupWeb() {
   // ---- API: status ----
   server.on("/api/status", HTTP_GET, []() {
     JsonDocument doc;
-    doc["running"]     = stirrer.isRunning();
-    doc["rpm"]         = stirrer.currentRpm();
-    doc["target"]      = stirrer.targetRpm();
-    doc["dir"]         = settings.direction ? "CW" : "CCW";
-    doc["softStart"]   = settings.softStart;
-    doc["softStop"]    = settings.softStop;
-    doc["pot"]         = settings.potControl;
-    doc["timerSec"]    = settings.timerSec;
-    doc["timerActive"] = timerActive;
-    doc["tempC"]       = lastTempC;
-    doc["restarts"]    = stallRestarts;
-    doc["uptime"]      = millis() / 1000;
+    uint32_t left = timerLeftSec();
+    doc["running"]      = stirrer.isRunning();
+    doc["rpm"]          = stirrer.currentRpm();
+    doc["target"]       = stirrer.targetRpm();
+    doc["dir"]          = settings.direction ? "CW" : "CCW";
+    doc["softStart"]    = settings.softStart;
+    doc["softStop"]     = settings.softStop;
+    doc["timerHours"]   = settings.timerSec / 3600;   // 0..48
+    doc["timerActive"]  = timerActive;
+    doc["timerLeftSec"] = left;
+    doc["uptime"]       = millis() / 1000;
     sendJson(doc);
   });
 
@@ -78,13 +81,20 @@ void setupWeb() {
       DeserializationError err = deserializeJson(doc, server.arg("plain"));
       if (!err) {
         JsonObject obj = doc.as<JsonObject>();
-        if (obj["rpm"].is<int>())       settings.rpm = constrain(obj["rpm"].as<int>(), RPM_MIN, RPM_MAX);
-        if (obj["dir"].is<const char*>()) settings.direction = obj["dir"].as<String>() == "CW";
-        if (obj["softStart"].is<bool>()) settings.softStart = obj["softStart"].as<bool>();
-        if (obj["softStop"].is<bool>())  settings.softStop  = obj["softStop"].as<bool>();
-        if (obj["pot"].is<bool>())       settings.potControl = obj["pot"].as<bool>();
-        if (obj["timerSec"].is<uint32_t>()) settings.timerSec = obj["timerSec"].as<uint32_t>();
+        if (obj["rpm"].is<int>())
+          settings.rpm = constrain(obj["rpm"].as<int>(), RPM_MIN, RPM_MAX);
+        if (obj["dir"].is<const char*>())
+          settings.direction = (obj["dir"].as<String>() == "CW");
+        if (obj["softStart"].is<bool>())  settings.softStart  = obj["softStart"].as<bool>();
+        if (obj["softStop"].is<bool>())   settings.softStop   = obj["softStop"].as<bool>();
+        if (obj["timerHours"].is<uint32_t>()) {
+          uint32_t h = obj["timerHours"].as<uint32_t>();
+          // 0 = off; otherwise clamp to 1..48 h and store in seconds.
+          settings.timerSec = (h == 0) ? 0 : (uint32_t)constrain(h,
+                                      (uint32_t)TIMER_HOURS_MIN, (uint32_t)TIMER_HOURS_MAX) * 3600UL;
+        }
         saveSettings(settings);
+        stirrer.setSoftRamp(settings.softStart);
       }
     }
     server.send(200, "application/json", "{\"ok\":true}");
@@ -93,11 +103,11 @@ void setupWeb() {
   // ---- API: start ----
   server.on("/api/start", HTTP_POST, []() {
     stirrer.setDirection(settings.direction);
-    stirrer.setTargetRpm(settings.potControl ? readPotRpm() : settings.rpm);
+    stirrer.setTargetRpm(settings.rpm);
     stirrer.setSoftRamp(settings.softStart);
     if (settings.timerSec > 0) {
       timerActive = true;
-      timerEndMs = millis() + (uint32_t)settings.timerSec * 1000UL;
+      timerEndMs  = millis() + (uint32_t)settings.timerSec * 1000UL;
     } else {
       timerActive = false;
     }
@@ -112,7 +122,7 @@ void setupWeb() {
     server.send(200, "application/json", "{\"ok\":true}");
   });
 
-  // ---- API: emergency stop ----
+  // ---- API: emergency stop (immediate, hard) ----
   server.on("/api/estop", HTTP_POST, []() {
     stirrer.emergencyStop();
     timerActive = false;
@@ -127,13 +137,7 @@ void setupWeb() {
     server.send(200, "application/json", "{\"ok\":true}");
   });
 
-  // ---- API: stall recovery (power-cycle 12V rail, resume previous) ----
-  server.on("/api/recover", HTTP_POST, []() {
-    doStallRecovery();
-    server.send(200, "application/json", "{\"ok\":true}");
-  });
-
-  // ---- OTA firmware upload (GET shows form, POST receives binary) ----
+  // ---- OTA firmware upload (GET = form, POST = flash) ----
   server.on("/update", HTTP_GET, []() {
     String html = F("<html><body style='font-family:system-ui;background:#0f1419;color:#e6edf3;padding:40px'>"
       "<h2>LabStir Firmware Update (OTA)</h2>"

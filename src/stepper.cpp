@@ -1,161 +1,119 @@
 /*
- * stepper.cpp - hardware timer1 driven step generation.
+ * stepper.cpp - AccelStepper-backed DRV8825 step generator.
  *
- * timer1 runs at 80 MHz with TIM_DIV1 -> 1 tick = 12.5 ns (80 ticks / us).
- * We use auto-reload (TIM_LOOP) and toggle STEP each interrupt, so the
- * programmed period is half the electrical step period (50% duty square wave).
+ * Continuous rotation is done with a far target position: AccelStepper's
+ * run() accelerates to the configured max speed and keeps the motor turning.
+ * A sign change on the target reverses direction; stop()/moveTo(current)
+ * decelerates to a standstill. AccelStepper owns the STEP/DIR pin toggling.
  *
- * ESP8266 notes:
- *  - The ISR must carry ICACHE_RAM_ATTR or the chip crashes on first tick.
- *  - timer1_isr_init() must be called once before enabling.
- *  - timer1 max ticks = 8388607 (23-bit). 1 RPM -> 3,000,000 ticks (ok).
- *  - TIM_DIV1 / TIM_EDGE / TIM_LOOP are provided by the core (Arduino.h).
+ * The ENABLE line (active LOW) is driven explicitly so the driver coasts
+ * (outputs disabled) whenever the motor is not actively running, keeping it
+ * cool. nSLEEP and nRESET are tied to 3.3 V on the PCB, so hardResetDriver()
+ * only recenters the position counter.
  */
-#include "config.h"
 #include "stepper.h"
 
-// Core ESP8266 timer1 API (declared in Arduino.h / cores/esp8266/Arduino.h)
-extern "C" {
-  void timer1_isr_init(void);
-  void timer1_attachInterrupt(void (*fn)(void));
-  void timer1_detachInterrupt(void);
-  void timer1_enable(uint8_t divider, uint8_t type, uint8_t reload);
-  void timer1_disable(void);
-  void timer1_write(uint32_t ticks);
-}
-
-static Stepper* g_inst = nullptr;
-static volatile bool g_stepState = false;
-
-static void ICACHE_RAM_ATTR stepIsr() {
-  if (!g_inst) return;
-  g_stepState = !g_stepState;
-  digitalWrite(PIN_STEP, g_stepState ? HIGH : LOW);
-}
+// Large enough that the deceleration window is never reached during a run.
+static const long FAR_TARGET = 1000000000L;
 
 void Stepper::begin() {
-  g_inst = this;
   pinMode(PIN_STEP,   OUTPUT);
   pinMode(PIN_DIR,    OUTPUT);
   pinMode(PIN_ENABLE, OUTPUT);
-  pinMode(PIN_RESET,  OUTPUT);
-
-  // nSLEEP is tied to 3.3V on the PCB (always awake).
-  // M0/M1/M2 are tied on the PCB for fixed 1/8 microstepping.
-  digitalWrite(PIN_RESET, HIGH);   // not in reset
-  enableDriver(false);             // EN high = disabled (active LOW)
   digitalWrite(PIN_STEP, LOW);
-
-  timer1_isr_init();
-  timer1_disable();
-  timer1_attachInterrupt(stepIsr);
-  timer1_enable(TIM_DIV1, TIM_EDGE, TIM_LOOP);
-  setTimerPeriodUs(1000000);       // idle ~1 s until started
+  digitalWrite(PIN_DIR,  dirCw ? HIGH : LOW);   // idle default, standard DRV8825: DIR HIGH = CW
+  enableDriver(false);                           // ENABLE HIGH = disabled
+  motor.stop();                                  // zero speed / clear target
 }
 
 void Stepper::enableDriver(bool on) {
-  digitalWrite(PIN_ENABLE, on ? LOW : HIGH);
+  digitalWrite(PIN_ENABLE, on ? LOW : HIGH);     // active LOW
 }
 
 void Stepper::hardResetDriver() {
-  digitalWrite(PIN_RESET, LOW);
-  delay(10);
-  digitalWrite(PIN_RESET, HIGH);
-  delay(2);
+  // nSLEEP / nRESET tied to 3.3 V -> nothing to pulse; re-home the counter.
+  motor.setCurrentPosition(0);
 }
 
 void Stepper::setDirection(bool cw) {
   dirCw = cw;
+  // Keep the idle pin sensible; AccelStepper refreshes it on the next step.
   digitalWrite(PIN_DIR, cw ? HIGH : LOW);
+  if (running) moveContinuous();   // re-target so the reversal takes effect
 }
 
 void Stepper::setTargetRpm(int rpm) {
   tgtRpm = constrain(rpm, RPM_MIN, RPM_MAX);
+  applyParams();                   // re-ramp toward the new max speed if running
 }
 
-void Stepper::setTimerPeriodUs(uint32_t us) {
-  // half period (toggle each interrupt), clamp to timer1 23-bit range
-  uint32_t halfUs = us / 2;
-  if (halfUs < 2) halfUs = 2;
-  uint32_t ticks = halfUs * 80UL;          // 80 ticks per us @ 80 MHz
-  if (ticks > 8388607UL) ticks = 8388607UL;
-  timer1_write(ticks);
-}
-
-void Stepper::applyInterval() {
-  long stepsPerSec = RPM_TO_STEPS_PER_SEC(curRpm);
-  if (stepsPerSec <= 0) {
-    setTimerPeriodUs(1000000);  // ~1 s idle
-    return;
+void Stepper::applyParams() {
+  long sps = RPM_TO_STEPS_PER_SEC(tgtRpm);          // steps/sec (>= 0)
+  motor.setMaxSpeed(sps > 0 ? (float)sps : 1.0f);    // maxSpeed must be > 0
+  if (softRamp && sps > 0) {
+    float rampS = (float)SOFT_ACCEL_TIME_MS / 1000.0f;
+    long  acc   = max(1L, (long)(sps / rampS));      // 0..max in SOFT_ACCEL_TIME_MS
+    motor.setAcceleration((float)acc);
+  } else {
+    motor.setAcceleration(1e6f);                    // hard start: near-instant
   }
-  uint32_t periodUs = 1000000UL / (uint32_t)stepsPerSec;
-  setTimerPeriodUs(periodUs);
+}
+
+void Stepper::moveContinuous() {
+  motor.moveTo(dirCw ? FAR_TARGET : -FAR_TARGET);
 }
 
 void Stepper::start() {
-  if (tgtRpm <= 0) return;
-  hardResetDriver();
-  digitalWrite(PIN_DIR, dirCw ? HIGH : LOW);  // latch direction
-  enableDriver(true);
-  running = true;
-  stopping = false;
-  if (softRamp) {
-    rampFromRpm = 0;
-    rampStartMs = millis();
-    curRpm = 0;
-  } else {
-    curRpm = tgtRpm;
+  if (tgtRpm <= 0) {
+    enableDriver(false);
+    running = false;
+    return;
   }
-  applyInterval();
+  hardResetDriver();            // re-home position counter
+  applyParams();
+  digitalWrite(PIN_DIR, dirCw ? HIGH : LOW);
+  enableDriver(true);           // ENABLE LOW = awake
+  moveContinuous();
+  running  = true;
+  stopping = false;
 }
 
 void Stepper::stop(bool soft) {
   if (!running) return;
-  if (soft && softRamp) {
-    stopping = true;
-    rampFromRpm = curRpm;
-    rampStartMs = millis();
+  stopping = soft && softRamp;
+  if (stopping) {
+    motor.stop();                // decelerate to a standstill over accel
   } else {
+    motor.setSpeed(0);           // hard stop: no decel
     running = false;
     stopping = false;
-    enableDriver(false);   // coast, less heat
+    enableDriver(false);         // coast: disable driver outputs
   }
 }
 
 void Stepper::emergencyStop() {
   running = false;
   stopping = false;
-  enableDriver(false);
-  curRpm = 0;
-  tgtRpm = 0;
-  g_stepState = false;
-  digitalWrite(PIN_STEP, LOW);
+  motor.stop();
+  motor.setSpeed(0);
+  enableDriver(false);           // immediate coast
 }
 
 void Stepper::update() {
   if (!running) return;
+  motor.run();                   // advance one step, ramping speed as needed
 
-  if (softRamp && !stopping) {
-    uint32_t elapsed = millis() - rampStartMs;
-    if (elapsed < SOFT_ACCEL_TIME_MS) {
-      curRpm = rampFromRpm + ((tgtRpm - rampFromRpm) * (long)elapsed) / SOFT_ACCEL_TIME_MS;
-    } else {
-      curRpm = tgtRpm;
-    }
-    applyInterval();
-  } else if (softRamp && stopping) {
-    uint32_t elapsed = millis() - rampStartMs;
-    if (elapsed < SOFT_ACCEL_TIME_MS) {
-      curRpm = rampFromRpm - (rampFromRpm * (long)elapsed) / SOFT_ACCEL_TIME_MS;
-      if (curRpm < 0) curRpm = 0;
-    } else {
-      curRpm = 0;
-    }
-    applyInterval();
-    if (curRpm <= 0) {
-      running = false;
-      stopping = false;
-      enableDriver(false);
-    }
+  if (stopping && !motor.isRunning()) {
+    running  = false;
+    stopping = false;
+    motor.setSpeed(0);
+    enableDriver(false);
   }
+}
+
+int Stepper::currentRpm() const {
+  // AccelStepper speed() is the live steps/sec (sign = direction).
+  long sps = (long)round(motor.speed());
+  long rpm = (sps * 60L) / STEPS_PER_REV;
+  return (int)constrain(rpm, RPM_MIN, RPM_MAX);
 }
